@@ -1,5 +1,9 @@
 # neatfrp
 
+[![npm version](https://img.shields.io/npm/v/neatfrp)](https://www.npmjs.com/package/neatfrp)
+[![license](https://img.shields.io/npm/l/neatfrp)](https://github.com/q32757468/neatfrp)
+[![repository](https://img.shields.io/badge/GitHub-q32757468%2Fneatfrp-blue)](https://github.com/q32757468/neatfrp)
+
 轻量级、高性能、**零运行时依赖**的 Node.js 内网端口穿透 CLI（支持 TCP 与 HTTP / WebSocket）。
 
 ## 特性
