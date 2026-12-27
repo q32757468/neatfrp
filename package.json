@@ -1,0 +1,52 @@
+{
+  "name": "neatfrp",
+  "version": "0.1.0",
+  "description": "Lightweight, high-performance, zero-dependency frp-like TCP and HTTP port forwarding CLI built with Node.js",
+  "type": "module",
+  "license": "MIT",
+  "author": "q32757468",
+  "homepage": "https://github.com/q32757468/neatfrp#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/q32757468/neatfrp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/q32757468/neatfrp/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "neatfrp": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "build:test": "rm -rf dist-test && tsc -p tsconfig.test.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "npm run build && npm run build:test && node --test --test-timeout=15000 dist-test/test/*.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "keywords": [
+    "frp",
+    "tunnel",
+    "port-forwarding",
+    "reverse-proxy",
+    "http",
+    "tcp",
+    "cli"
+  ],
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}
