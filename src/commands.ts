@@ -1,6 +1,20 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { ERROR_CATALOG, EXIT_CODES } from './errors.js';
 
-export const VERSION = '0.1.0';
+function loadPackageVersion(): string {
+  for (const rel of ['../package.json', '../../package.json']) {
+    const url = new URL(rel, import.meta.url);
+    if (existsSync(url)) {
+      const pkg = JSON.parse(readFileSync(url, 'utf8')) as { name?: unknown; version?: unknown };
+      if (pkg.name === 'neatfrp' && typeof pkg.version === 'string') {
+        return pkg.version;
+      }
+    }
+  }
+  throw new Error('Unable to locate neatfrp package.json to read version');
+}
+
+export const VERSION: string = loadPackageVersion();
 
 export const CAPABILITIES = {
   name: 'neatfrp',
