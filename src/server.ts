@@ -1,5 +1,4 @@
 import { randomInt } from 'node:crypto';
-import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import net, { type AddressInfo, type Server as NetServer, type Socket } from 'node:net';
 import tls from 'node:tls';
 import {
@@ -10,7 +9,7 @@ import {
   loadServerTlsOptions,
   verifyProof,
 } from './auth.js';
-import { formatHttpUrl, isPortAllowed, type PortRange } from './config.js';
+import { isPortAllowed, type PortRange } from './config.js';
 import { NeatFrpError, getErrnoCode } from './errors.js';
 import type { Logger } from './logger.js';
 import {
@@ -27,7 +26,6 @@ export interface ServerOptions {
   bind: string;
   port: number;
   proxyBind: string;
-  publicHost?: string | undefined;
   allowPorts: PortRange[];
   maxSessions: number;
   maxProxies: number;
@@ -56,7 +54,7 @@ interface PendingWaiter {
 
 interface ActiveProxy {
   info: RegisteredProxy;
-  server: NetServer | http.Server;
+  server: NetServer;
   activeSockets: Set<Socket>;
 }
 
@@ -71,99 +69,7 @@ export interface TunnelServerHandle {
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const MAX_IDLE_POOL_FACTOR = 4;
 
-function formatHostHeader(host: string, port: number): string {
-  const formatted = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-  return `${formatted}:${port}`;
-}
-
-function appendForwardedFor(existing: string | string[] | undefined, remoteIp: string): string {
-  if (!remoteIp) {
-    return Array.isArray(existing) ? existing.join(', ') : (existing ?? '');
-  }
-  if (!existing) return remoteIp;
-  const base = Array.isArray(existing) ? existing.join(', ') : existing;
-  return base ? `${base}, ${remoteIp}` : remoteIp;
-}
-
-const HOP_BY_HOP_HEADERS = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-connection',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'te',
-  'trailer',
-]);
-
-function buildProxyHeaders(req: IncomingMessage, proxy: RegisteredProxy): IncomingHttpHeaders {
-  const headers: IncomingHttpHeaders = { ...req.headers };
-  const connHeader = headers['connection'];
-  if (connHeader !== undefined) {
-    const rawList = Array.isArray(connHeader) ? connHeader.join(',') : connHeader;
-    for (const token of rawList.split(',')) {
-      const lower = token.trim().toLowerCase();
-      if (lower && lower !== 'transfer-encoding') {
-        delete headers[lower];
-      }
-    }
-  }
-  for (const hop of HOP_BY_HOP_HEADERS) {
-    delete headers[hop];
-  }
-  headers['connection'] = 'close';
-
-  const remoteIp = req.socket.remoteAddress ?? '';
-  const xff = appendForwardedFor(headers['x-forwarded-for'], remoteIp);
-  if (xff) headers['x-forwarded-for'] = xff;
-  if (!headers['x-forwarded-proto']) {
-    headers['x-forwarded-proto'] = 'http';
-  }
-  if (!headers['x-forwarded-host'] && req.headers.host) {
-    headers['x-forwarded-host'] = req.headers.host;
-  }
-  if (proxy.rewriteHost) {
-    headers['host'] = formatHostHeader(proxy.localHost, proxy.localPort);
-  }
-  return headers;
-}
-
-function buildRawUpgradeRequest(req: IncomingMessage, proxy: RegisteredProxy): string {
-  const lines: string[] = [`${req.method ?? 'GET'} ${req.url ?? '/'} HTTP/${req.httpVersion || '1.1'}`];
-  const existingXff: string[] = [];
-  let hasXfp = false;
-  let hasXfh = false;
-  const remoteIp = req.socket.remoteAddress ?? '';
-  const origHost = req.headers.host;
-
-  for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
-    const key = req.rawHeaders[i] ?? '';
-    const value = req.rawHeaders[i + 1] ?? '';
-    const lower = key.toLowerCase();
-    if (lower === 'host' && proxy.rewriteHost) {
-      lines.push(`Host: ${formatHostHeader(proxy.localHost, proxy.localPort)}`);
-      continue;
-    }
-    if (lower === 'x-forwarded-for') {
-      if (value.trim()) existingXff.push(value.trim());
-      continue;
-    }
-    if (lower === 'x-forwarded-proto') hasXfp = true;
-    if (lower === 'x-forwarded-host') hasXfh = true;
-    lines.push(`${key}: ${value}`);
-  }
-
-  if (proxy.rewriteHost && origHost === undefined) {
-    lines.push(`Host: ${formatHostHeader(proxy.localHost, proxy.localPort)}`);
-  }
-  const mergedXff = appendForwardedFor(existingXff.length > 0 ? existingXff.join(', ') : undefined, remoteIp);
-  if (mergedXff) lines.push(`X-Forwarded-For: ${mergedXff}`);
-  if (!hasXfp) lines.push('X-Forwarded-Proto: http');
-  if (!hasXfh && origHost) lines.push(`X-Forwarded-Host: ${origHost}`);
-
-  return `${lines.join('\r\n')}\r\n\r\n`;
-}
-
-function listenOnPort(server: NetServer | http.Server, host: string, port: number): Promise<number> {
+function listenOnPort(server: NetServer, host: string, port: number): Promise<number> {
   return new Promise((resolve, reject) => {
     const onError = (err: Error): void => {
       server.off('listening', onListening);
@@ -185,7 +91,7 @@ function listenOnPort(server: NetServer | http.Server, host: string, port: numbe
 }
 
 async function bindWithPolicy(
-  server: NetServer | http.Server,
+  server: NetServer,
   host: string,
   requestedPort: number,
   allowPorts: PortRange[],
@@ -261,14 +167,11 @@ async function bindWithPolicy(
   throw new NeatFrpError('E_PORT_IN_USE', 'No free remote port available within --allow-ports ranges');
 }
 
-function closeServer(server: NetServer | http.Server): Promise<void> {
+function closeServer(server: NetServer): Promise<void> {
   return new Promise((resolve) => {
     if (!server.listening) {
       resolve();
       return;
-    }
-    if (server instanceof http.Server) {
-      server.closeAllConnections?.();
     }
     server.close(() => resolve());
   });
@@ -529,13 +432,9 @@ class ClientSession {
           localHost: rule.localHost,
           localPort: rule.localPort,
           remotePort: rule.remotePort,
-          rewriteHost: rule.rewriteHost,
         };
         const activeSockets = new Set<Socket>();
-        const server =
-          rule.type === 'http'
-            ? this.createHttpProxyServer(info, activeSockets)
-            : this.createTcpProxyServer(info, activeSockets);
+        const server = this.createTcpProxyServer(info, activeSockets);
         const actualPort = await bindWithPolicy(
           server,
           this.opts.proxyBind,
@@ -549,9 +448,6 @@ class ClientSession {
           throw new NeatFrpError('E_SESSION_CLOSED', 'Session closed during proxy registration');
         }
         info.remotePort = actualPort;
-        if (rule.type === 'http' && this.opts.publicHost) {
-          info.url = formatHttpUrl(this.opts.publicHost, actualPort);
-        }
         this.usedPorts.add(actualPort);
         bound.push({ info, server, activeSockets });
         registered.push(info);
@@ -585,12 +481,11 @@ class ClientSession {
       rule === null ||
       typeof rule.name !== 'string' ||
       !rule.name ||
-      (rule.type !== 'tcp' && rule.type !== 'http') ||
+      rule.type !== 'tcp' ||
       typeof rule.localHost !== 'string' ||
       !rule.localHost ||
       rule.localHost.length > 253 ||
       /[\s\x00-\x1f\x7f]/.test(rule.localHost) ||
-      typeof rule.rewriteHost !== 'boolean' ||
       !Number.isInteger(rule.localPort) ||
       rule.localPort < 1 ||
       rule.localPort > 65535 ||
@@ -643,186 +538,6 @@ class ClientSession {
     });
     server.on('error', (err) => {
       this.opts.logger.warn(`TCP proxy ${proxy.name} error: ${err.message}`);
-    });
-    return server;
-  }
-
-  private createHttpProxyServer(proxy: RegisteredProxy, activeSockets: Set<Socket>): http.Server {
-    const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
-      if (this.closed || this.stats.activeConns >= this.opts.maxConns) {
-        res.statusCode = 503;
-        res.setHeader('content-type', 'text/plain; charset=utf-8');
-        res.end('Service Unavailable');
-        return;
-      }
-
-      const remoteAddr = `${req.socket.remoteAddress ?? ''}:${req.socket.remotePort ?? ''}`;
-      const headers = buildProxyHeaders(req, proxy);
-      let finished = false;
-      let activeCounted = false;
-      let activeWorkConn: Socket | undefined;
-      let cancelAcquire: (() => void) | undefined;
-
-      const done = (): void => {
-        if (finished) return;
-        finished = true;
-        cancelAcquire?.();
-        if (activeWorkConn && !activeWorkConn.destroyed) {
-          activeWorkConn.destroy();
-        }
-        if (activeCounted) {
-          this.stats.activeConns = Math.max(0, this.stats.activeConns - 1);
-          activeCounted = false;
-        }
-      };
-
-      this.stats.activeConns += 1;
-      this.stats.totalConns += 1;
-      activeCounted = true;
-
-      const sendBadGateway = (msg: string): void => {
-        if (!res.headersSent && !res.writableEnded) {
-          res.statusCode = 502;
-          res.setHeader('content-type', 'text/plain; charset=utf-8');
-          res.end(`Bad Gateway: ${msg}`);
-        } else if (!res.destroyed) {
-          res.destroy();
-        }
-      };
-
-      const acquired = this.acquireWorkConn(proxy.name, remoteAddr);
-      cancelAcquire = acquired.cancel;
-
-      const onEarlyAbort = (): void => {
-        if (!res.writableEnded) {
-          cancelAcquire?.();
-          activeWorkConn?.destroy();
-        }
-        done();
-      };
-      req.once('error', onEarlyAbort);
-      res.once('close', onEarlyAbort);
-
-      acquired.promise.then(
-        (workConn) => {
-          if (finished || req.destroyed || res.destroyed) {
-            workConn.destroy();
-            done();
-            return;
-          }
-          activeWorkConn = workConn;
-          const proxyReq = http.request({
-            host: proxy.localHost,
-            port: proxy.localPort,
-            method: req.method ?? 'GET',
-            path: req.url ?? '/',
-            headers,
-            agent: false,
-            createConnection: () => workConn,
-          });
-
-          proxyReq.on('response', (proxyRes) => {
-            if (res.headersSent || res.destroyed) {
-              proxyRes.resume();
-              return;
-            }
-            res.writeHead(proxyRes.statusCode ?? 502, proxyRes.statusMessage, proxyRes.headers);
-            proxyRes.on('data', (chunk: Buffer) => {
-              this.stats.bytesOut += chunk.length;
-            });
-            proxyRes.on('error', () => {
-              this.stats.errors += 1;
-              res.destroy();
-              done();
-            });
-            proxyRes.pipe(res);
-          });
-
-          proxyReq.on('error', (err) => {
-            this.stats.errors += 1;
-            sendBadGateway(err.message);
-            done();
-          });
-
-          res.once('finish', done);
-          res.off('close', onEarlyAbort);
-          req.off('error', onEarlyAbort);
-          res.once('close', () => {
-            if (!res.writableEnded) {
-              proxyReq.destroy();
-              workConn.destroy();
-            }
-            done();
-          });
-          req.once('error', () => {
-            proxyReq.destroy();
-            workConn.destroy();
-            done();
-          });
-
-          req.on('data', (chunk: Buffer) => {
-            this.stats.bytesIn += chunk.length;
-          });
-          req.pipe(proxyReq);
-        },
-        (err: unknown) => {
-          res.off('close', onEarlyAbort);
-          req.off('error', onEarlyAbort);
-          this.stats.errors += 1;
-          const msg = err instanceof Error ? err.message : String(err);
-          sendBadGateway(msg);
-          done();
-        },
-      );
-    });
-
-    // Support WebSocket / HTTP Upgrade transparently through the tunnel.
-    server.on('upgrade', (req: IncomingMessage, clientSocket: Socket, head: Buffer) => {
-      if (this.closed || this.stats.activeConns >= this.opts.maxConns) {
-        clientSocket.destroy();
-        return;
-      }
-      activeSockets.add(clientSocket);
-      clientSocket.once('close', () => activeSockets.delete(clientSocket));
-      clientSocket.setNoDelay(true);
-      clientSocket.pause();
-      const remoteAddr = `${clientSocket.remoteAddress ?? ''}:${clientSocket.remotePort ?? ''}`;
-      const { promise, cancel } = this.acquireWorkConn(proxy.name, remoteAddr);
-      let clientClosed = false;
-
-      const onEarlyClose = (): void => {
-        clientClosed = true;
-        cancel();
-      };
-      clientSocket.once('close', onEarlyClose);
-      clientSocket.once('error', onEarlyClose);
-
-      promise.then(
-        (workConn) => {
-          clientSocket.off('close', onEarlyClose);
-          clientSocket.off('error', onEarlyClose);
-          if (clientClosed || clientSocket.destroyed) {
-            workConn.destroy();
-            return;
-          }
-          const rawReq = buildRawUpgradeRequest(req, proxy);
-          workConn.write(rawReq);
-          if (head.length > 0) workConn.write(head);
-          bridgeSockets(clientSocket, workConn, this.stats);
-          clientSocket.resume();
-        },
-        () => {
-          clientSocket.off('close', onEarlyClose);
-          clientSocket.off('error', onEarlyClose);
-          if (!clientSocket.destroyed) {
-            clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
-          }
-        },
-      );
-    });
-
-    server.on('error', (err) => {
-      this.opts.logger.warn(`HTTP proxy ${proxy.name} error: ${err.message}`);
     });
     return server;
   }
@@ -980,7 +695,6 @@ export async function startTunnelServer(opts: ServerOptions): Promise<TunnelServ
               sessionId,
               poolTarget: opts.poolTarget,
               heartbeatIntervalMs: opts.heartbeatIntervalMs,
-              ...(opts.publicHost ? { publicHost: opts.publicHost } : {}),
             };
             sendFrame(socket, authOkPayload);
             opts.logger.info(`Session ${sessionId.slice(0, 8)} authenticated`);

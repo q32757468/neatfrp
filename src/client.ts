@@ -1,7 +1,6 @@
 import net, { type Socket } from 'node:net';
 import tls from 'node:tls';
 import { buildClientTlsOptions, computeControlProof, computeWorkProof } from './auth.js';
-import { formatHttpUrl } from './config.js';
 import { NeatFrpError, toNeatFrpError } from './errors.js';
 import type { Logger } from './logger.js';
 import {
@@ -131,13 +130,6 @@ function connectLocal(host: string, port: number, timeoutMs: number): Promise<So
   });
 }
 
-function normalizeDisplayHost(publicHost: string | undefined, serverHost: string): string {
-  if (!publicHost || publicHost === '0.0.0.0' || publicHost === '::') {
-    return serverHost;
-  }
-  return publicHost;
-}
-
 export function startTunnelClient(opts: ClientOptions): TunnelClientHandle {
   const stats = new StatsCounter();
   let stopped = false;
@@ -169,7 +161,6 @@ export function startTunnelClient(opts: ClientOptions): TunnelClientHandle {
 
     let sessionId = '';
     let requiresAuth = false;
-    let publicHost: string | undefined;
     let inFlightWork = 0;
     let sessionAlive = true;
 
@@ -401,7 +392,6 @@ export function startTunnelClient(opts: ClientOptions): TunnelClientHandle {
 
           if (msg.t === 'auth_ok') {
             sessionId = msg.sessionId;
-            publicHost = msg.publicHost;
             heartbeatTimeoutMs = Math.max(msg.heartbeatIntervalMs * 3, 5_000);
             resetWatchdog();
             sendFrame(control, { t: 'register', proxies: opts.proxies });
@@ -419,10 +409,7 @@ export function startTunnelClient(opts: ClientOptions): TunnelClientHandle {
               handshakeTimer = undefined;
             }
             onReachReady();
-            const hostForUrl = normalizeDisplayHost(publicHost, opts.serverHost);
-            activeProxies = msg.proxies.map((p) =>
-              p.type === 'http' ? { ...p, url: p.url ?? formatHttpUrl(hostForUrl, p.remotePort) } : p,
-            );
+            activeProxies = msg.proxies;
             opts.onStateChange?.('ready');
             opts.onReady?.(activeProxies);
             for (let i = 0; i < opts.poolSize; i += 1) {

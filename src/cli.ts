@@ -160,8 +160,7 @@ async function spawnDetachedChild(
 }
 
 function formatProxyLine(p: RegisteredProxy): string {
-  const base = `${p.type} ${p.localHost}:${p.localPort} -> :${p.remotePort}`;
-  return p.url ? `${base} (${p.url})` : base;
+  return `${p.type} ${p.localHost}:${p.localPort} -> :${p.remotePort}`;
 }
 
 function formatReadyHuman(payload: Record<string, unknown>): string {
@@ -193,7 +192,6 @@ function parseServerArgs(args: string[]): {
   bind: string;
   port: number;
   proxyBind: string;
-  publicHost: string | undefined;
   allowPortsRaw: string | undefined;
   maxSessions: number;
   maxProxies: number;
@@ -216,7 +214,6 @@ function parseServerArgs(args: string[]): {
       bind: { type: 'string' },
       port: { type: 'string' },
       'proxy-bind': { type: 'string' },
-      'public-host': { type: 'string' },
       'allow-ports': { type: 'string' },
       'max-sessions': { type: 'string' },
       'max-proxies': { type: 'string' },
@@ -257,7 +254,6 @@ function parseServerArgs(args: string[]): {
         ? parsePort(String(cfg['port']), 'config.port', true)
         : 7000;
   const proxyBind = values['proxy-bind'] ?? asString(cfg['proxyBind']) ?? '0.0.0.0';
-  const publicHost = values['public-host'] ?? asString(cfg['publicHost']);
   const allowPortsRaw = values['allow-ports'] ?? asString(cfg['allowPorts']);
   const maxSessions =
     values['max-sessions'] !== undefined
@@ -328,7 +324,6 @@ function parseServerArgs(args: string[]): {
     bind,
     port,
     proxyBind,
-    publicHost,
     allowPortsRaw,
     maxSessions,
     maxProxies,
@@ -376,8 +371,6 @@ function parseClientArgs(args: string[]): {
     options: {
       server: { type: 'string', short: 's' },
       tcp: { type: 'string', short: 'p', multiple: true },
-      http: { type: 'string', multiple: true },
-      'rewrite-host': { type: 'boolean' },
       'pool-size': { type: 'string' },
       'connect-timeout': { type: 'string' },
       'no-reconnect': { type: 'boolean' },
@@ -411,7 +404,6 @@ function parseClientArgs(args: string[]): {
   const serverRaw = values.server ?? asString(cfg['server']) ?? '127.0.0.1:7000';
   const { host: serverHost, port: serverPort } = parseHostPort(serverRaw, '127.0.0.1', 'server');
 
-  const rewriteHost = values['rewrite-host'] ?? asBoolean(cfg['rewriteHost']) ?? false;
   const existingNames = new Set<string>();
   const proxies: ProxyRule[] = [];
 
@@ -421,20 +413,17 @@ function parseClientArgs(args: string[]): {
       throw new NeatFrpError('E_CONFIG', 'config.proxies must be an array');
     }
     cfgProxies.forEach((raw, idx) => {
-      proxies.push(normalizeProxyRule(raw, idx, existingNames, rewriteHost));
+      proxies.push(normalizeProxyRule(raw, idx, existingNames));
     });
   }
   for (const spec of values.tcp ?? []) {
-    proxies.push(parseProxySpec(spec, 'tcp', false, existingNames));
-  }
-  for (const spec of values.http ?? []) {
-    proxies.push(parseProxySpec(spec, 'http', rewriteHost, existingNames));
+    proxies.push(parseProxySpec(spec, existingNames));
   }
 
   if (proxies.length === 0) {
     throw new NeatFrpError(
       'E_INVALID_ARGS',
-      'At least one proxy rule is required (-p/--tcp or --http or config.proxies)',
+      'At least one proxy rule is required (-p/--tcp or config.proxies)',
     );
   }
 
@@ -519,7 +508,6 @@ async function runServerCommand(rawArgs: string[], fullArgv: string[]): Promise<
       bind: parsed.bind,
       port: parsed.port,
       proxyBind: parsed.proxyBind,
-      publicHost: parsed.publicHost ?? null,
       allowPorts: parsePortRanges(parsed.allowPortsRaw),
       maxSessions: parsed.maxSessions,
       maxProxies: parsed.maxProxies,
@@ -588,7 +576,6 @@ async function runServerCommand(rawArgs: string[], fullArgv: string[]): Promise<
     bind: parsed.bind,
     port: parsed.port,
     proxyBind: parsed.proxyBind,
-    publicHost: parsed.publicHost,
     allowPorts: parsePortRanges(parsed.allowPortsRaw),
     maxSessions: parsed.maxSessions,
     maxProxies: parsed.maxProxies,

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { NeatFrpError } from './errors.js';
-import type { ProxyRule, ProxyType } from './protocol.js';
+import type { ProxyRule } from './protocol.js';
 
 export interface PortRange {
   min: number;
@@ -100,13 +100,11 @@ export function parseHostPort(raw: string, defaultHost: string, label = 'server'
 
 export function parseProxySpec(
   spec: string,
-  type: ProxyType,
-  rewriteHost: boolean,
   existingNames: Set<string>,
 ): ProxyRule {
   const trimmed = spec.trim();
   if (!trimmed) {
-    throw new NeatFrpError('E_INVALID_ARGS', `Empty ${type} proxy spec`);
+    throw new NeatFrpError('E_INVALID_ARGS', 'Empty tcp proxy spec');
   }
 
   let localHost = '127.0.0.1';
@@ -160,12 +158,12 @@ export function parseProxySpec(
     } else {
       throw new NeatFrpError(
         'E_INVALID_ARGS',
-        `Invalid ${type} proxy spec: "${trimmed}" (expected [localHost:]localPort[:remotePort])`,
+        `Invalid tcp proxy spec: "${trimmed}" (expected [localHost:]localPort[:remotePort])`,
       );
     }
   }
 
-  const baseName = `${type}-${localPort}-${remotePort}`;
+  const baseName = `tcp-${localPort}-${remotePort}`;
   let name = baseName;
   let seq = 2;
   while (existingNames.has(name)) {
@@ -176,22 +174,21 @@ export function parseProxySpec(
 
   return {
     name,
-    type,
+    type: 'tcp',
     localHost,
     localPort,
     remotePort,
-    rewriteHost: type === 'http' ? rewriteHost : false,
   };
 }
 
-export function normalizeProxyRule(raw: unknown, index: number, existingNames: Set<string>, defaultRewriteHost: boolean): ProxyRule {
+export function normalizeProxyRule(raw: unknown, index: number, existingNames: Set<string>): ProxyRule {
   if (typeof raw !== 'object' || raw === null) {
     throw new NeatFrpError('E_CONFIG', `proxies[${index}] must be an object`);
   }
   const item = raw as Record<string, unknown>;
   const type = item['type'] === undefined ? 'tcp' : item['type'];
-  if (type !== 'tcp' && type !== 'http') {
-    throw new NeatFrpError('E_CONFIG', `proxies[${index}].type must be "tcp" or "http"`);
+  if (type !== 'tcp') {
+    throw new NeatFrpError('E_CONFIG', `proxies[${index}].type must be "tcp"`);
   }
   const localHost = typeof item['localHost'] === 'string' && item['localHost'] ? item['localHost'] : '127.0.0.1';
   const localPort =
@@ -212,14 +209,7 @@ export function normalizeProxyRule(raw: unknown, index: number, existingNames: S
           : (() => {
               throw new NeatFrpError('E_CONFIG', `proxies[${index}].remotePort must be a port integer`);
             })();
-  const rewriteHost =
-    type === 'http'
-      ? typeof item['rewriteHost'] === 'boolean'
-        ? item['rewriteHost']
-        : defaultRewriteHost
-      : false;
-
-  const requestedName = typeof item['name'] === 'string' && item['name'].trim() ? item['name'].trim() : `${type}-${localPort}-${remotePort}`;
+  const requestedName = typeof item['name'] === 'string' && item['name'].trim() ? item['name'].trim() : `tcp-${localPort}-${remotePort}`;
   let name = requestedName;
   let seq = 2;
   while (existingNames.has(name)) {
@@ -228,7 +218,7 @@ export function normalizeProxyRule(raw: unknown, index: number, existingNames: S
   }
   existingNames.add(name);
 
-  return { name, type, localHost, localPort, remotePort, rewriteHost };
+  return { name, type: 'tcp', localHost, localPort, remotePort };
 }
 
 export function readConfigFile(filePath: string): Record<string, unknown> {
@@ -248,12 +238,6 @@ export function readConfigFile(filePath: string): Record<string, unknown> {
     throw new NeatFrpError('E_CONFIG', `Config file must contain a JSON object: ${filePath}`);
   }
   return parsed as Record<string, unknown>;
-}
-
-export function formatHttpUrl(host: string, port: number): string {
-  const needsBrackets = host.includes(':') && !host.startsWith('[');
-  const formattedHost = needsBrackets ? `[${host}]` : host;
-  return `http://${formattedHost}:${port}`;
 }
 
 export function redactSecrets<T>(value: T): T {
@@ -280,6 +264,9 @@ export function resolveToken(options: {
   configToken: unknown;
   insecureNoAuth: boolean;
 }): { token: string | undefined; requiresAuth: boolean } {
+  if (options.insecureNoAuth) {
+    return { token: undefined, requiresAuth: false };
+  }
   if (options.tokenFlag !== undefined && options.tokenFlag.length > 0) {
     return { token: options.tokenFlag, requiresAuth: true };
   }
@@ -291,11 +278,5 @@ export function resolveToken(options: {
   if (typeof options.configToken === 'string' && options.configToken.length > 0) {
     return { token: options.configToken, requiresAuth: true };
   }
-  if (options.insecureNoAuth) {
-    return { token: undefined, requiresAuth: false };
-  }
-  throw new NeatFrpError(
-    'E_MISSING_TOKEN',
-    `No auth token provided (checked --token, env ${envName}, and config file).`,
-  );
+  return { token: undefined, requiresAuth: false };
 }

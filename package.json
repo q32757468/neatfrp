@@ -1,7 +1,7 @@
 {
   "name": "neatfrp",
-  "version": "0.1.2",
-  "description": "Lightweight, high-performance, zero-dependency frp-like TCP and HTTP port forwarding CLI built with Node.js",
+  "version": "0.2.0",
+  "description": "Lightweight, high-performance, zero-dependency frp-like TCP port forwarding CLI built with Node.js",
   "type": "module",
   "license": "MIT",
   "author": "q32757468",
@@ -40,8 +40,6 @@
     "frp",
     "tunnel",
     "port-forwarding",
-    "reverse-proxy",
-    "http",
     "tcp",
     "cli"
   ],

@@ -35,7 +35,7 @@ export const ERROR_CATALOG = {
   E_MISSING_TOKEN: {
     exitCode: EXIT_CODES.USAGE,
     retryable: false,
-    defaultHint: 'Set NEATFRP_TOKEN, pass --token/--token-env, or pass --insecure-no-auth for local testing.',
+    defaultHint: 'The server requires authentication; set NEATFRP_TOKEN or pass --token/--token-env.',
   },
   E_AUTH_FAILED: {
     exitCode: EXIT_CODES.AUTH,

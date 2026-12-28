@@ -126,7 +126,6 @@ test('TCP tunnel forwards concurrent connections and large payloads intact', asy
             localHost: '127.0.0.1',
             localPort,
             remotePort: 0,
-            rewriteHost: false,
           },
         ],
         poolSize: 4,
@@ -160,7 +159,7 @@ test('TCP tunnel forwards concurrent connections and large payloads intact', asy
   }
 });
 
-test('HTTP tunnel forwards requests, headers, rewriteHost, 502 on closed target, and upgrade', async () => {
+test('TCP tunnel forwards HTTP, WebSocket upgrade, and closes on unreachable target', async () => {
   const localHttp = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
@@ -171,9 +170,6 @@ test('HTTP tunnel forwards requests, headers, rewriteHost, 502 on closed target,
           method: req.method,
           url: req.url,
           host: req.headers.host,
-          xff: req.headers['x-forwarded-for'],
-          xfp: req.headers['x-forwarded-proto'],
-          xfh: req.headers['x-forwarded-host'],
           body: Buffer.concat(chunks).toString('utf8'),
         }),
       );
@@ -204,7 +200,6 @@ test('HTTP tunnel forwards requests, headers, rewriteHost, 502 on closed target,
     bind: '127.0.0.1',
     port: 0,
     proxyBind: '127.0.0.1',
-    publicHost: '127.0.0.1',
     allowPorts: [],
     maxSessions: 8,
     maxProxies: 8,
@@ -213,44 +208,39 @@ test('HTTP tunnel forwards requests, headers, rewriteHost, 502 on closed target,
     heartbeatIntervalMs: 5000,
     heartbeatTimeoutMs: 15000,
     workAcquireTimeoutMs: 5000,
-    token: 'http-secret',
-    requiresAuth: true,
+    requiresAuth: false,
     logger: SILENT_LOGGER,
   });
 
-  // Obtain an unused port to verify 502 handling when local service is down.
   const temp = net.createServer();
   const deadLocalPort = await listen(temp);
   await close(temp);
 
   let client: ReturnType<typeof startTunnelClient> | undefined;
   try {
-    const registered = await waitForReady<Array<{ name: string; remotePort: number; url?: string }>>((onReady) => {
+    const registered = await waitForReady<Array<{ name: string; remotePort: number }>>((onReady) => {
       client = startTunnelClient({
         serverHost: '127.0.0.1',
         serverPort: server.port,
         proxies: [
           {
             name: 'web',
-            type: 'http',
+            type: 'tcp',
             localHost: '127.0.0.1',
             localPort,
             remotePort: 0,
-            rewriteHost: true,
           },
           {
             name: 'dead',
-            type: 'http',
+            type: 'tcp',
             localHost: '127.0.0.1',
             localPort: deadLocalPort,
             remotePort: 0,
-            rewriteHost: false,
           },
         ],
         poolSize: 2,
         connectTimeoutMs: 5000,
         reconnect: false,
-        token: 'http-secret',
         tls: false,
         logger: SILENT_LOGGER,
         onReady,
@@ -259,9 +249,8 @@ test('HTTP tunnel forwards requests, headers, rewriteHost, 502 on closed target,
 
     const web = registered.find((p) => p.name === 'web')!;
     const dead = registered.find((p) => p.name === 'dead')!;
-    assert.equal(web.url, `http://127.0.0.1:${web.remotePort}`);
 
-    const postRes = await fetch(`${web.url}/api/echo?x=1`, {
+    const postRes = await fetch(`http://127.0.0.1:${web.remotePort}/api/echo?x=1`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ msg: 'hi' }),
@@ -270,17 +259,13 @@ test('HTTP tunnel forwards requests, headers, rewriteHost, 502 on closed target,
     const body = (await postRes.json()) as Record<string, unknown>;
     assert.equal(body['method'], 'POST');
     assert.equal(body['url'], '/api/echo?x=1');
-    assert.equal(body['host'], `127.0.0.1:${localPort}`);
-    assert.ok(typeof body['xff'] === 'string' && (body['xff'] as string).length > 0);
-    assert.equal(body['xfp'], 'http');
-    assert.equal(body['xfh'], `127.0.0.1:${web.remotePort}`);
+    assert.equal(body['host'], `127.0.0.1:${web.remotePort}`);
     assert.equal(body['body'], JSON.stringify({ msg: 'hi' }));
 
-    // Verify 502 Bad Gateway when upstream is unreachable.
-    const badRes = await fetch(`${dead.url}/`);
-    assert.equal(badRes.status, 502);
+    // Unreachable local target closes the forwarded TCP connection cleanly.
+    await assert.rejects(() => fetch(`http://127.0.0.1:${dead.remotePort}/`));
 
-    // Verify HTTP Upgrade / WebSocket tunneling.
+    // WebSocket / HTTP Upgrade passes through transparently over TCP.
     const upgradeReply = await new Promise<string>((resolvePromise, reject) => {
       const sock = net.connect({ host: '127.0.0.1', port: web.remotePort });
       let buf = '';
@@ -308,7 +293,7 @@ test('HTTP tunnel forwards requests, headers, rewriteHost, 502 on closed target,
       });
     });
     assert.ok(upgradeReply.includes('101 Switching Protocols'));
-    assert.ok(upgradeReply.includes(`X-Upstream-Host: 127.0.0.1:${localPort}`));
+    assert.ok(upgradeReply.includes(`X-Upstream-Host: 127.0.0.1:${web.remotePort}`));
     assert.ok(upgradeReply.includes('echo:ping-ws'));
   } finally {
     await client?.stop();
@@ -341,7 +326,7 @@ test('server rejects invalid tokens and out-of-range ports with semantic error c
       serverHost: '127.0.0.1',
       serverPort: server.port,
       proxies: [
-        { name: 'a', type: 'tcp', localHost: '127.0.0.1', localPort: 3000, remotePort: 0, rewriteHost: false },
+        { name: 'a', type: 'tcp', localHost: '127.0.0.1', localPort: 3000, remotePort: 0 },
       ],
       poolSize: 1,
       connectTimeoutMs: 3000,
@@ -355,11 +340,30 @@ test('server rejects invalid tokens and out-of-range ports with semantic error c
       (err: unknown) => err instanceof NeatFrpError && err.code === 'E_AUTH_FAILED' && err.exitCode === EXIT_CODES.AUTH,
     );
 
+    // Client without token connecting to auth-enabled server fails with E_MISSING_TOKEN.
+    const missingToken = startTunnelClient({
+      serverHost: '127.0.0.1',
+      serverPort: server.port,
+      proxies: [
+        { name: 'no-tok', type: 'tcp', localHost: '127.0.0.1', localPort: 3000, remotePort: 0 },
+      ],
+      poolSize: 1,
+      connectTimeoutMs: 3000,
+      reconnect: false,
+      tls: false,
+      logger: SILENT_LOGGER,
+    });
+    await assert.rejects(
+      () => missingToken.done,
+      (err: unknown) =>
+        err instanceof NeatFrpError && err.code === 'E_MISSING_TOKEN' && err.exitCode === EXIT_CODES.USAGE,
+    );
+
     const forbiddenPort = startTunnelClient({
       serverHost: '127.0.0.1',
       serverPort: server.port,
       proxies: [
-        { name: 'b', type: 'tcp', localHost: '127.0.0.1', localPort: 3000, remotePort: 29999, rewriteHost: false },
+        { name: 'b', type: 'tcp', localHost: '127.0.0.1', localPort: 3000, remotePort: 29999 },
       ],
       poolSize: 1,
       connectTimeoutMs: 3000,
@@ -384,7 +388,7 @@ test('server rejects invalid tokens and out-of-range ports with semantic error c
           serverHost: '127.0.0.1',
           serverPort: server.port,
           proxies: [
-            { name: 'c', type: 'tcp', localHost: '127.0.0.1', localPort: 3000, remotePort: 0, rewriteHost: false },
+            { name: 'c', type: 'tcp', localHost: '127.0.0.1', localPort: 3000, remotePort: 0 },
           ],
           poolSize: 1,
           connectTimeoutMs: 3000,
@@ -449,7 +453,6 @@ test('TLS tunnel works with CA-verified certificates', async () => {
     bind: '127.0.0.1',
     port: 0,
     proxyBind: '127.0.0.1',
-    publicHost: '127.0.0.1',
     allowPorts: [],
     maxSessions: 4,
     maxProxies: 4,
@@ -467,18 +470,17 @@ test('TLS tunnel works with CA-verified certificates', async () => {
 
   let client: ReturnType<typeof startTunnelClient> | undefined;
   try {
-    const reg = await waitForReady<Array<{ url?: string }>>((onReady) => {
+    const reg = await waitForReady<Array<{ remotePort: number }>>((onReady) => {
       client = startTunnelClient({
         serverHost: '127.0.0.1',
         serverPort: server.port,
         proxies: [
           {
-            name: 'tls-http',
-            type: 'http',
+            name: 'tls-tcp',
+            type: 'tcp',
             localHost: '127.0.0.1',
             localPort,
             remotePort: 0,
-            rewriteHost: false,
           },
         ],
         poolSize: 2,
@@ -492,7 +494,7 @@ test('TLS tunnel works with CA-verified certificates', async () => {
       });
     });
 
-    const res = await fetch(reg[0]!.url!);
+    const res = await fetch(`http://127.0.0.1:${reg[0]!.remotePort}/`);
     assert.equal(await res.text(), 'over-tls');
   } finally {
     await client?.stop();
@@ -502,25 +504,35 @@ test('TLS tunnel works with CA-verified certificates', async () => {
   }
 });
 
-test('CLI supports capabilities, dry-run redaction, missing-token error, and detach/status/stop lifecycle', async () => {
+test('CLI supports capabilities, optional token, dry-run redaction, and detach/status/stop lifecycle', async () => {
   // capabilities --json
   const capRes = await runCli(['capabilities', '--json']);
   assert.equal(capRes.code, 0);
   const caps = JSON.parse(capRes.stdout) as Record<string, unknown>;
   assert.equal(caps['name'], 'neatfrp');
+  assert.deepEqual(caps['transports'], ['tcp']);
   assert.ok(caps['exitCodes']);
   assert.ok(caps['errors']);
 
-  // Missing token fails fast with exit code 2 and structured JSON on stderr.
-  const noTokenRes = await runCli(['server', '--port', '0', '--json'], { NEATFRP_TOKEN: '' });
-  assert.equal(noTokenRes.code, EXIT_CODES.USAGE);
-  const errObj = JSON.parse(noTokenRes.stderr) as Record<string, unknown>;
-  assert.equal(errObj['code'], 'E_MISSING_TOKEN');
-  assert.equal(errObj['ok'], false);
+  // Missing token is allowed by default (requiresAuth: false).
+  const noTokenDry = await runCli(['server', '--port', '0', '--dry-run', '--json'], { NEATFRP_TOKEN: '' });
+  assert.equal(noTokenDry.code, 0, noTokenDry.stderr);
+  const noTokenJson = JSON.parse(noTokenDry.stdout) as Record<string, unknown>;
+  assert.equal(noTokenJson['requiresAuth'], false);
+
+  // --insecure-no-auth disables auth even if NEATFRP_TOKEN is set.
+  const noAuthOverride = await runCli(
+    ['server', '--port', '0', '--insecure-no-auth', '--dry-run', '--json'],
+    { NEATFRP_TOKEN: 'should-be-ignored' },
+  );
+  assert.equal(noAuthOverride.code, 0, noAuthOverride.stderr);
+  const noAuthJson = JSON.parse(noAuthOverride.stdout) as Record<string, unknown>;
+  assert.equal(noAuthJson['requiresAuth'], false);
+  assert.ok(!noAuthOverride.stdout.includes('should-be-ignored'));
 
   // dry-run redacts secret token
   const dryRes = await runCli(
-    ['client', '-s', '127.0.0.1:7000', '--http', '3000', '--dry-run', '--json'],
+    ['client', '-s', '127.0.0.1:7000', '-p', '3000', '--dry-run', '--json'],
     { NEATFRP_TOKEN: 'super-secret-value' },
   );
   assert.equal(dryRes.code, 0);
@@ -528,8 +540,9 @@ test('CLI supports capabilities, dry-run redaction, missing-token error, and det
   const dryJson = JSON.parse(dryRes.stdout) as Record<string, unknown>;
   assert.equal(dryJson['token'], '[REDACTED]');
   assert.equal(dryJson['dryRun'], true);
+  assert.equal(dryJson['requiresAuth'], true);
 
-  // Full --detach -> HTTP fetch -> status -> stop (idempotent) lifecycle
+  // Full --detach (without NEATFRP_TOKEN) -> HTTP fetch over TCP -> status -> stop lifecycle
   const dir = mkdtempSync(join(tmpdir(), 'neatfrp-cli-'));
   const serverState = join(dir, 'server.json');
   const clientState = join(dir, 'client.json');
@@ -547,8 +560,6 @@ test('CLI supports capabilities, dry-run redaction, missing-token error, and det
         '127.0.0.1',
         '--proxy-bind',
         '127.0.0.1',
-        '--public-host',
-        '127.0.0.1',
         '--port',
         '0',
         '--state-file',
@@ -556,7 +567,7 @@ test('CLI supports capabilities, dry-run redaction, missing-token error, and det
         '--detach',
         '--json',
       ],
-      { NEATFRP_TOKEN: 'cli-secret' },
+      { NEATFRP_TOKEN: '' },
     );
     assert.equal(serverStart.code, 0, serverStart.stderr);
     const serverReady = JSON.parse(serverStart.stdout) as {
@@ -564,9 +575,11 @@ test('CLI supports capabilities, dry-run redaction, missing-token error, and det
       event: string;
       port: number;
       pid: number;
+      requiresAuth: boolean;
     };
     assert.equal(serverReady.ok, true);
     assert.equal(serverReady.event, 'ready');
+    assert.equal(serverReady.requiresAuth, false);
     assert.ok(serverReady.port > 0);
 
     // Duplicate --detach on the same state file must fail cleanly instead of orphaning the old PID.
@@ -582,7 +595,7 @@ test('CLI supports capabilities, dry-run redaction, missing-token error, and det
         '--detach',
         '--json',
       ],
-      { NEATFRP_TOKEN: 'cli-secret' },
+      { NEATFRP_TOKEN: '' },
     );
     assert.equal(dupStart.code, EXIT_CODES.STATE);
     const dupErr = JSON.parse(dupStart.stderr) as { code: string };
@@ -593,28 +606,29 @@ test('CLI supports capabilities, dry-run redaction, missing-token error, and det
         'client',
         '-s',
         `127.0.0.1:${serverReady.port}`,
-        '--http',
+        '-p',
         `${localPort}:0`,
         '--state-file',
         clientState,
         '--detach',
         '--json',
       ],
-      { NEATFRP_TOKEN: 'cli-secret' },
+      { NEATFRP_TOKEN: '' },
     );
     assert.equal(clientStart.code, 0, clientStart.stderr);
     const clientReady = JSON.parse(clientStart.stdout) as {
       ok: boolean;
       event: string;
       pid: number;
-      proxies: Array<{ url: string; remotePort: number }>;
+      proxies: Array<{ type: string; remotePort: number }>;
     };
     assert.equal(clientReady.ok, true);
     assert.equal(clientReady.event, 'ready');
-    const publicUrl = clientReady.proxies[0]!.url;
-    assert.ok(publicUrl.startsWith('http://127.0.0.1:'));
+    assert.equal(clientReady.proxies[0]!.type, 'tcp');
+    const remotePort = clientReady.proxies[0]!.remotePort;
+    assert.ok(remotePort > 0);
 
-    const httpRes = await fetch(publicUrl);
+    const httpRes = await fetch(`http://127.0.0.1:${remotePort}/`);
     assert.equal(httpRes.status, 200);
     assert.deepEqual(await httpRes.json(), { ok: true, source: 'local-app' });
 
@@ -623,11 +637,11 @@ test('CLI supports capabilities, dry-run redaction, missing-token error, and det
     const statusJson = JSON.parse(statusRes.stdout) as {
       running: boolean;
       state: string;
-      proxies: Array<{ url: string }>;
+      proxies: Array<{ remotePort: number }>;
     };
     assert.equal(statusJson.running, true);
     assert.equal(statusJson.state, 'ready');
-    assert.equal(statusJson.proxies[0]!.url, publicUrl);
+    assert.equal(statusJson.proxies[0]!.remotePort, remotePort);
 
     const stopClient = await runCli(['stop', '--state-file', clientState, '--json']);
     assert.equal(stopClient.code, 0);
@@ -662,7 +676,6 @@ test('client automatically reconnects after server restart', async () => {
       bind: '127.0.0.1',
       port: controlPort,
       proxyBind: '127.0.0.1',
-      publicHost: '127.0.0.1',
       allowPorts: [],
       maxSessions: 4,
       maxProxies: 4,
@@ -697,11 +710,10 @@ test('client automatically reconnects after server restart', async () => {
     proxies: [
       {
         name: 'reconn',
-        type: 'http',
+        type: 'tcp',
         localHost: '127.0.0.1',
         localPort,
         remotePort: fixedRemotePort,
-        rewriteHost: false,
       },
     ],
     poolSize: 2,
@@ -744,7 +756,7 @@ test('client automatically reconnects after server restart', async () => {
   }
 });
 
-test('review regressions: version sync, error catalog, HTTP close header, TLS/config validation, subcommand help, protocol validation', async () => {
+test('review regressions: version sync, error catalog, removed HTTP flags, TLS/config validation, subcommand help, protocol validation', async () => {
   // L4: VERSION matches package.json
   const pkg = JSON.parse(readFileSync(join(PROJECT_ROOT, 'package.json'), 'utf8')) as { version: string };
   assert.equal(VERSION, pkg.version);
@@ -795,23 +807,22 @@ test('review regressions: version sync, error catalog, HTTP close header, TLS/co
     rmSync(cfgDir, { recursive: true, force: true });
   }
 
-  // H2: HTTP proxy strips hop-by-hop headers and sends Connection: close upstream
-  const headerEcho = http.createServer((req, res) => {
-    res.setHeader('content-type', 'application/json');
-    res.end(
-      JSON.stringify({
-        connection: req.headers.connection ?? null,
-        keepAlive: req.headers['keep-alive'] ?? null,
-        customHop: req.headers['x-hop-test'] ?? null,
-      }),
-    );
-  });
-  const localPort = await listen(headerEcho);
+  // Removed HTTP-only CLI flags are rejected with E_INVALID_ARGS.
+  for (const args of [
+    ['client', '-s', '127.0.0.1:7000', '--http', '3000', '--json'],
+    ['client', '-s', '127.0.0.1:7000', '-p', '3000', '--rewrite-host', '--json'],
+    ['server', '--port', '0', '--public-host', '127.0.0.1', '--json'],
+  ]) {
+    const res = await runCli(args, { NEATFRP_TOKEN: '' });
+    assert.equal(res.code, EXIT_CODES.USAGE);
+    assert.equal((JSON.parse(res.stderr) as { code: string }).code, 'E_INVALID_ARGS');
+  }
+
+  // Server rejects legacy type: 'http', CRLF localHost, and duplicate proxy names with E_PROTOCOL.
   const server = await startTunnelServer({
     bind: '127.0.0.1',
     port: 0,
     proxyBind: '127.0.0.1',
-    publicHost: '127.0.0.1',
     allowPorts: [],
     maxSessions: 4,
     maxProxies: 4,
@@ -825,120 +836,49 @@ test('review regressions: version sync, error catalog, HTTP close header, TLS/co
     logger: SILENT_LOGGER,
   });
 
-  let client: ReturnType<typeof startTunnelClient> | undefined;
   try {
-    const reg = await waitForReady<Array<{ remotePort: number }>>((onReady) => {
-      client = startTunnelClient({
-        serverHost: '127.0.0.1',
-        serverPort: server.port,
-        proxies: [
-          { name: 'hdr', type: 'http', localHost: '127.0.0.1', localPort, remotePort: 0, rewriteHost: false },
-        ],
-        poolSize: 2,
-        connectTimeoutMs: 3000,
-        reconnect: false,
-        token: 'reg-secret',
-        tls: false,
-        logger: SILENT_LOGGER,
-        onReady,
-      });
-    });
-
-    const rawResponse = await new Promise<string>((resolvePromise, reject) => {
-      const sock = net.connect({ host: '127.0.0.1', port: reg[0]!.remotePort });
-      let data = '';
-      sock.once('error', reject);
-      sock.once('connect', () => {
-        sock.write(
-          `GET / HTTP/1.1\r\nHost: 127.0.0.1:${reg[0]!.remotePort}\r\nConnection: keep-alive, x-hop-test\r\nKeep-Alive: timeout=30\r\nX-Hop-Test: secret\r\n\r\n`,
+    const registerExpectError = (proxies: Array<Record<string, unknown>>) =>
+      new Promise<{ t: string; code?: string }>((resolvePromise, reject) => {
+        const sock = net.connect({ host: '127.0.0.1', port: server.port });
+        sock.once('error', reject);
+        new FrameReader(
+          sock,
+          (msg) => {
+            if (msg.t === 'challenge') {
+              sendFrame(sock, {
+                t: 'auth',
+                role: 'control',
+                v: 1,
+                proof: computeControlProof('reg-secret', msg.nonce),
+              });
+            } else if (msg.t === 'auth_ok') {
+              sendFrame(sock, {
+                t: 'register',
+                proxies: proxies as never,
+              });
+            } else if (msg.t === 'register_err') {
+              sock.destroy();
+              resolvePromise({ t: msg.t, code: msg.code });
+            }
+          },
+          reject,
         );
       });
-      sock.on('data', (chunk: Buffer) => {
-        data += chunk.toString('utf8');
-        if (data.includes('}')) {
-          sock.end();
-          resolvePromise(data);
-        }
-      });
-    });
-    const jsonStart = rawResponse.indexOf('{');
-    const hdrs = JSON.parse(rawResponse.slice(jsonStart)) as {
-      connection: string | null;
-      keepAlive: string | null;
-      customHop: string | null;
-    };
-    assert.equal(hdrs.connection, 'close');
-    assert.equal(hdrs.keepAlive, null);
-    assert.equal(hdrs.customHop, null);
 
-    // M1 & H1: server rejects CRLF localHost and duplicate proxy names with E_PROTOCOL
-    const badRegResult = await new Promise<{ t: string; code?: string }>((resolvePromise, reject) => {
-      const sock = net.connect({ host: '127.0.0.1', port: server.port });
-      sock.once('error', reject);
-      new FrameReader(
-        sock,
-        (msg) => {
-          if (msg.t === 'challenge') {
-            sendFrame(sock, {
-              t: 'auth',
-              role: 'control',
-              v: 1,
-              proof: computeControlProof('reg-secret', msg.nonce),
-            });
-          } else if (msg.t === 'auth_ok') {
-            sendFrame(sock, {
-              t: 'register',
-              proxies: [
-                {
-                  name: 'dup',
-                  type: 'http',
-                  localHost: '127.0.0.1\r\nX-Injected: 1',
-                  localPort: 80,
-                  remotePort: 0,
-                  rewriteHost: true,
-                },
-              ],
-            });
-          } else if (msg.t === 'register_err') {
-            sock.destroy();
-            resolvePromise({ t: msg.t, code: msg.code });
-          }
-        },
-        reject,
-      );
-    });
+    const httpTypeResult = await registerExpectError([
+      { name: 'legacy-http', type: 'http', localHost: '127.0.0.1', localPort: 80, remotePort: 0 },
+    ]);
+    assert.equal(httpTypeResult.code, 'E_PROTOCOL');
+
+    const badRegResult = await registerExpectError([
+      { name: 'dup', type: 'tcp', localHost: '127.0.0.1\r\nX-Injected: 1', localPort: 80, remotePort: 0 },
+    ]);
     assert.equal(badRegResult.code, 'E_PROTOCOL');
 
-    // H1: duplicate proxy names in one register batch are rejected with E_PROTOCOL
-    const dupNameResult = await new Promise<{ t: string; code?: string }>((resolvePromise, reject) => {
-      const sock = net.connect({ host: '127.0.0.1', port: server.port });
-      sock.once('error', reject);
-      new FrameReader(
-        sock,
-        (msg) => {
-          if (msg.t === 'challenge') {
-            sendFrame(sock, {
-              t: 'auth',
-              role: 'control',
-              v: 1,
-              proof: computeControlProof('reg-secret', msg.nonce),
-            });
-          } else if (msg.t === 'auth_ok') {
-            sendFrame(sock, {
-              t: 'register',
-              proxies: [
-                { name: 'same', type: 'tcp', localHost: '127.0.0.1', localPort: 80, remotePort: 0, rewriteHost: false },
-                { name: 'same', type: 'tcp', localHost: '127.0.0.1', localPort: 81, remotePort: 0, rewriteHost: false },
-              ],
-            });
-          } else if (msg.t === 'register_err') {
-            sock.destroy();
-            resolvePromise({ t: msg.t, code: msg.code });
-          }
-        },
-        reject,
-      );
-    });
+    const dupNameResult = await registerExpectError([
+      { name: 'same', type: 'tcp', localHost: '127.0.0.1', localPort: 80, remotePort: 0 },
+      { name: 'same', type: 'tcp', localHost: '127.0.0.1', localPort: 81, remotePort: 0 },
+    ]);
     assert.equal(dupNameResult.code, 'E_PROTOCOL');
 
     // M4: FrameReader rejects oversized chunk before unbounded buffering
@@ -955,8 +895,6 @@ test('review regressions: version sync, error catalog, HTTP close header, TLS/co
     assert.ok(frameErr instanceof NeatFrpError && frameErr.code === 'E_PROTOCOL');
     dummySocket.destroy();
   } finally {
-    await client?.stop();
     await server.close();
-    await close(headerEcho);
   }
 });

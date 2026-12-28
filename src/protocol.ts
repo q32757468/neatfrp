@@ -5,7 +5,7 @@ export const PROTOCOL_VERSION = 1;
 export const MAX_FRAME_BYTES = 64 * 1024;
 const MAX_BUFFER_BYTES = (MAX_FRAME_BYTES + 4) * 2;
 
-export type ProxyType = 'tcp' | 'http';
+export type ProxyType = 'tcp';
 
 export interface ProxyRule {
   name: string;
@@ -13,16 +13,13 @@ export interface ProxyRule {
   localHost: string;
   localPort: number;
   remotePort: number;
-  rewriteHost: boolean;
 }
 
-export interface RegisteredProxy extends ProxyRule {
-  url?: string;
-}
+export type RegisteredProxy = ProxyRule;
 
 export type ServerMessage =
   | { t: 'challenge'; v: 1; nonce: string; requiresAuth: boolean }
-  | { t: 'auth_ok'; sessionId: string; poolTarget: number; heartbeatIntervalMs: number; publicHost?: string }
+  | { t: 'auth_ok'; sessionId: string; poolTarget: number; heartbeatIntervalMs: number }
   | { t: 'auth_err'; code: ErrorCode; message: string; hint: string }
   | { t: 'register_ok'; proxies: RegisteredProxy[] }
   | { t: 'register_err'; code: ErrorCode; message: string; hint: string; failedProxy?: string }
