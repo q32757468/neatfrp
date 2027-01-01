@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net, { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -544,8 +544,6 @@ test('CLI supports capabilities, optional token, dry-run redaction, and detach/s
 
   // Full --detach (without NEATFRP_TOKEN) -> HTTP fetch over TCP -> status -> stop lifecycle
   const dir = mkdtempSync(join(tmpdir(), 'neatfrp-cli-'));
-  const serverState = join(dir, 'server.json');
-  const clientState = join(dir, 'client.json');
   const localHttp = http.createServer((_req, res) => {
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ ok: true, source: 'local-app' }));
@@ -562,8 +560,10 @@ test('CLI supports capabilities, optional token, dry-run redaction, and detach/s
         '127.0.0.1',
         '--port',
         '0',
-        '--state-file',
-        serverState,
+        '--name',
+        'srv-1',
+        '--state-dir',
+        dir,
         '--detach',
         '--json',
       ],
@@ -575,14 +575,18 @@ test('CLI supports capabilities, optional token, dry-run redaction, and detach/s
       event: string;
       port: number;
       pid: number;
+      stateDir: string;
+      stateFile: string;
       requiresAuth: boolean;
     };
     assert.equal(serverReady.ok, true);
     assert.equal(serverReady.event, 'ready');
     assert.equal(serverReady.requiresAuth, false);
+    assert.equal(serverReady.stateDir, dir);
+    assert.equal(serverReady.stateFile, join(dir, 'server-srv-1.json'));
     assert.ok(serverReady.port > 0);
 
-    // Duplicate --detach on the same state file must fail cleanly instead of orphaning the old PID.
+    // Duplicate --detach on the same role/name/state-dir must fail cleanly instead of orphaning the old PID.
     const dupStart = await runCli(
       [
         'server',
@@ -590,8 +594,10 @@ test('CLI supports capabilities, optional token, dry-run redaction, and detach/s
         '127.0.0.1',
         '--port',
         '0',
-        '--state-file',
-        serverState,
+        '--name',
+        'srv-1',
+        '--state-dir',
+        dir,
         '--detach',
         '--json',
       ],
@@ -608,8 +614,10 @@ test('CLI supports capabilities, optional token, dry-run redaction, and detach/s
         `127.0.0.1:${serverReady.port}`,
         '-p',
         `${localPort}:0`,
-        '--state-file',
-        clientState,
+        '--name',
+        'cli-1',
+        '--state-dir',
+        dir,
         '--detach',
         '--json',
       ],
@@ -620,10 +628,14 @@ test('CLI supports capabilities, optional token, dry-run redaction, and detach/s
       ok: boolean;
       event: string;
       pid: number;
+      stateDir: string;
+      stateFile: string;
       proxies: Array<{ type: string; remotePort: number }>;
     };
     assert.equal(clientReady.ok, true);
     assert.equal(clientReady.event, 'ready');
+    assert.equal(clientReady.stateDir, dir);
+    assert.equal(clientReady.stateFile, join(dir, 'client-cli-1.json'));
     assert.equal(clientReady.proxies[0]!.type, 'tcp');
     const remotePort = clientReady.proxies[0]!.remotePort;
     assert.ok(remotePort > 0);
@@ -632,34 +644,60 @@ test('CLI supports capabilities, optional token, dry-run redaction, and detach/s
     assert.equal(httpRes.status, 200);
     assert.deepEqual(await httpRes.json(), { ok: true, source: 'local-app' });
 
-    const statusRes = await runCli(['status', '--state-file', clientState, '--json']);
+    const statusRes = await runCli(['status', '--role', 'client', '--name', 'cli-1', '--json'], {
+      NEATFRP_STATE_DIR: dir,
+    });
     assert.equal(statusRes.code, 0);
     const statusJson = JSON.parse(statusRes.stdout) as {
       running: boolean;
       state: string;
+      stateDir: string;
+      stateFile: string;
       proxies: Array<{ remotePort: number }>;
     };
     assert.equal(statusJson.running, true);
     assert.equal(statusJson.state, 'ready');
+    assert.equal(statusJson.stateDir, dir);
+    assert.equal(statusJson.stateFile, join(dir, 'client-cli-1.json'));
     assert.equal(statusJson.proxies[0]!.remotePort, remotePort);
 
-    const stopClient = await runCli(['stop', '--state-file', clientState, '--json']);
+    const stopClient = await runCli([
+      'stop',
+      '--role',
+      'client',
+      '--name',
+      'cli-1',
+      '--state-dir',
+      dir,
+      '--json',
+    ]);
     assert.equal(stopClient.code, 0);
     const stoppedClientJson = JSON.parse(stopClient.stdout) as { ok: boolean; alreadyStopped: boolean };
     assert.equal(stoppedClientJson.ok, true);
     assert.equal(stoppedClientJson.alreadyStopped, false);
 
-    const stopServer = await runCli(['stop', '--state-file', serverState, '--json']);
+    const stopServer = await runCli(['stop', '--role', 'server', '--name', 'srv-1', '--json'], {
+      NEATFRP_STATE_DIR: dir,
+    });
     assert.equal(stopServer.code, 0);
 
     // Stopping a missing state file returns E_NOT_RUNNING (exit code 6).
-    const stopAgain = await runCli(['stop', '--state-file', serverState, '--json']);
+    const stopAgain = await runCli([
+      'stop',
+      '--role',
+      'server',
+      '--name',
+      'srv-1',
+      '--state-dir',
+      dir,
+      '--json',
+    ]);
     assert.equal(stopAgain.code, EXIT_CODES.STATE);
     const stopErr = JSON.parse(stopAgain.stderr) as { code: string };
     assert.equal(stopErr.code, 'E_NOT_RUNNING');
   } finally {
-    await runCli(['stop', '--state-file', clientState, '--json']);
-    await runCli(['stop', '--state-file', serverState, '--json']);
+    await runCli(['stop', '--role', 'client', '--name', 'cli-1', '--state-dir', dir, '--json']);
+    await runCli(['stop', '--role', 'server', '--name', 'srv-1', '--state-dir', dir, '--json']);
     await close(localHttp);
     rmSync(dir, { recursive: true, force: true });
   }
@@ -803,8 +841,77 @@ test('review regressions: version sync, error catalog, removed HTTP flags, TLS/c
     const zeroHbRes = await runCli(['server', '--config', zeroHbPath, '--json'], { NEATFRP_TOKEN: 'secret' });
     assert.equal(zeroHbRes.code, EXIT_CODES.USAGE);
     assert.equal((JSON.parse(zeroHbRes.stderr) as { code: string }).code, 'E_INVALID_ARGS');
+
+    // Legacy config.stateFile is explicitly rejected with E_CONFIG.
+    const oldStateCfg = join(cfgDir, 'old-state.json');
+    writeFileSync(oldStateCfg, JSON.stringify({ stateFile: join(cfgDir, 'legacy.json') }));
+    const oldStateRes = await runCli(['server', '--config', oldStateCfg, '--json'], { NEATFRP_TOKEN: '' });
+    assert.equal(oldStateRes.code, EXIT_CODES.USAGE);
+    assert.equal((JSON.parse(oldStateRes.stderr) as { code: string }).code, 'E_CONFIG');
+
+    // Invalid config.name and empty config.stateDir fail with E_CONFIG referencing config keys.
+    const badNameCfg = join(cfgDir, 'bad-name.json');
+    writeFileSync(badNameCfg, JSON.stringify({ name: 'foo/bar' }));
+    const badNameRes = await runCli(['server', '--config', badNameCfg, '--json'], { NEATFRP_TOKEN: '' });
+    assert.equal(badNameRes.code, EXIT_CODES.USAGE);
+    const badNameErr = JSON.parse(badNameRes.stderr) as { code: string; message: string };
+    assert.equal(badNameErr.code, 'E_CONFIG');
+    assert.ok(badNameErr.message.includes('config.name'));
+
+    const emptyDirCfg = join(cfgDir, 'empty-dir.json');
+    writeFileSync(emptyDirCfg, JSON.stringify({ stateDir: '   ' }));
+    const emptyDirRes = await runCli(['client', '-s', '127.0.0.1:7000', '-p', '3000', '--config', emptyDirCfg, '--json'], {
+      NEATFRP_TOKEN: '',
+    });
+    assert.equal(emptyDirRes.code, EXIT_CODES.USAGE);
+    const emptyDirErr = JSON.parse(emptyDirRes.stderr) as { code: string; message: string };
+    assert.equal(emptyDirErr.code, 'E_CONFIG');
+    assert.ok(emptyDirErr.message.includes('config.stateDir'));
+
+    // Startup fails fast with E_STATE_FILE when --state-dir points to an existing regular file.
+    const fileAsDir = join(cfgDir, 'not-a-dir');
+    writeFileSync(fileAsDir, 'blocker');
+    for (const args of [
+      ['server', '--bind', '127.0.0.1', '--port', '0', '--state-dir', fileAsDir, '--json'],
+      ['client', '-s', '127.0.0.1:1', '-p', '3000', '--state-dir', fileAsDir, '--no-reconnect', '--json'],
+    ]) {
+      const failStateRes = await runCli(args, { NEATFRP_TOKEN: '' });
+      assert.equal(failStateRes.code, EXIT_CODES.STATE, `expected exit 6 for ${args.join(' ')}`);
+      assert.equal((JSON.parse(failStateRes.stderr) as { code: string }).code, 'E_STATE_FILE');
+    }
+
+    // config.stateDir works and --dry-run does not create a nonexistent directory.
+    const cfgStateDir = join(cfgDir, 'from-config-never-created');
+    const goodStateCfg = join(cfgDir, 'good-state.json');
+    writeFileSync(goodStateCfg, JSON.stringify({ stateDir: cfgStateDir, name: 'cfg-inst' }));
+    const dryCfgRes = await runCli(['server', '--config', goodStateCfg, '--dry-run', '--json'], {
+      NEATFRP_TOKEN: '',
+    });
+    assert.equal(dryCfgRes.code, 0, dryCfgRes.stderr);
+    const dryCfgJson = JSON.parse(dryCfgRes.stdout) as { stateDir: string; stateFile: string };
+    assert.equal(dryCfgJson.stateDir, cfgStateDir);
+    assert.equal(dryCfgJson.stateFile, join(cfgStateDir, 'server-cfg-inst.json'));
+    assert.equal(existsSync(cfgStateDir), false);
   } finally {
     rmSync(cfgDir, { recursive: true, force: true });
+  }
+
+  // Removed --state-file CLI flag and invalid --name / --state-dir values are rejected with E_INVALID_ARGS.
+  for (const args of [
+    ['server', '--state-file', '/tmp/a.json', '--json'],
+    ['client', '-s', '127.0.0.1:7000', '-p', '3000', '--state-file', '/tmp/a.json', '--json'],
+    ['status', '--state-file', '/tmp/a.json', '--json'],
+    ['stop', '--state-file', '/tmp/a.json', '--json'],
+    ['server', '--name', 'foo/bar', '--json'],
+    ['server', '--name', '..', '--json'],
+    ['server', '--name', '', '--json'],
+    ['server', '--name', 'a'.repeat(65), '--json'],
+    ['server', '--state-dir', '   ', '--json'],
+    ['status', '--name', 'bad:name', '--json'],
+  ]) {
+    const res = await runCli(args, { NEATFRP_TOKEN: '' });
+    assert.equal(res.code, EXIT_CODES.USAGE, `expected exit 2 for ${args.join(' ')}`);
+    assert.equal((JSON.parse(res.stderr) as { code: string }).code, 'E_INVALID_ARGS');
   }
 
   // Removed HTTP-only CLI flags are rejected with E_INVALID_ARGS.

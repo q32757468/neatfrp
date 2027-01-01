@@ -19,11 +19,14 @@ import { createLogger, type Logger } from './logger.js';
 import type { ProxyRule, RegisteredProxy } from './protocol.js';
 import { startTunnelServer } from './server.js';
 import {
-  defaultStateFile,
   ensureStateFileNotRunning,
+  readProcessFingerprint,
   readStatus,
-  removeStateFile,
+  removeStateFileIfOwned,
+  resolveStateDir,
+  stateFilePath,
   stopByStateFile,
+  validateInstanceName,
   writeStateAtomic,
   type RuntimeState,
   type StateRecord,
@@ -180,6 +183,39 @@ function formatReadyHuman(payload: Record<string, unknown>): string {
   return lines.join('\n');
 }
 
+function resolveConfiguredState(
+  cfg: Record<string, unknown>,
+  role: 'server' | 'client',
+  nameFlag: string | undefined,
+  stateDirFlag: string | undefined,
+): { name: string; stateDir: string; stateFile: string } {
+  if (cfg['stateFile'] !== undefined) {
+    throw new NeatFrpError(
+      'E_CONFIG',
+      'config.stateFile has been removed; use config.stateDir instead',
+    );
+  }
+  if (cfg['name'] !== undefined && typeof cfg['name'] !== 'string') {
+    throw new NeatFrpError('E_CONFIG', 'config.name must be a string');
+  }
+  if (cfg['stateDir'] !== undefined && typeof cfg['stateDir'] !== 'string') {
+    throw new NeatFrpError('E_CONFIG', 'config.stateDir must be a string');
+  }
+  const name =
+    nameFlag !== undefined
+      ? validateInstanceName(nameFlag)
+      : cfg['name'] !== undefined
+        ? validateInstanceName(cfg['name'] as string, { label: 'config.name', code: 'E_CONFIG' })
+        : 'default';
+  const stateDir =
+    stateDirFlag !== undefined
+      ? resolveStateDir(stateDirFlag)
+      : cfg['stateDir'] !== undefined
+        ? resolveStateDir(cfg['stateDir'] as string, { label: 'config.stateDir', code: 'E_CONFIG' })
+        : resolveStateDir();
+  return { name, stateDir, stateFile: stateFilePath(stateDir, role, name) };
+}
+
 function parseServerArgs(args: string[]): {
   json: boolean;
   quiet: boolean;
@@ -187,6 +223,7 @@ function parseServerArgs(args: string[]): {
   detach: boolean;
   waitReadyMs: number;
   name: string;
+  stateDir: string;
   stateFile: string;
   ttlSeconds: number | undefined;
   bind: string;
@@ -229,7 +266,7 @@ function parseServerArgs(args: string[]): {
       'tls-ca': { type: 'string' },
       config: { type: 'string' },
       name: { type: 'string' },
-      'state-file': { type: 'string' },
+      'state-dir': { type: 'string' },
       ttl: { type: 'string' },
       detach: { type: 'boolean' },
       'wait-ready-ms': { type: 'string' },
@@ -244,8 +281,12 @@ function parseServerArgs(args: string[]): {
   }
 
   const cfg = values.config ? readConfigFile(values.config) : {};
-  const name = values.name ?? asString(cfg['name']) ?? 'default';
-  const stateFile = values['state-file'] ?? asString(cfg['stateFile']) ?? defaultStateFile('server', name);
+  const { name, stateDir, stateFile } = resolveConfiguredState(
+    cfg,
+    'server',
+    values.name,
+    values['state-dir'],
+  );
   const bind = values.bind ?? asString(cfg['bind']) ?? '0.0.0.0';
   const port =
     values.port !== undefined
@@ -319,6 +360,7 @@ function parseServerArgs(args: string[]): {
     detach: values.detach ?? false,
     waitReadyMs,
     name,
+    stateDir,
     stateFile,
     ttlSeconds,
     bind,
@@ -347,6 +389,7 @@ function parseClientArgs(args: string[]): {
   detach: boolean;
   waitReadyMs: number;
   name: string;
+  stateDir: string;
   stateFile: string;
   ttlSeconds: number | undefined;
   serverHost: string;
@@ -384,7 +427,7 @@ function parseClientArgs(args: string[]): {
       'tls-insecure': { type: 'boolean' },
       config: { type: 'string' },
       name: { type: 'string' },
-      'state-file': { type: 'string' },
+      'state-dir': { type: 'string' },
       ttl: { type: 'string' },
       detach: { type: 'boolean' },
       'wait-ready-ms': { type: 'string' },
@@ -399,8 +442,12 @@ function parseClientArgs(args: string[]): {
   }
 
   const cfg = values.config ? readConfigFile(values.config) : {};
-  const name = values.name ?? asString(cfg['name']) ?? 'default';
-  const stateFile = values['state-file'] ?? asString(cfg['stateFile']) ?? defaultStateFile('client', name);
+  const { name, stateDir, stateFile } = resolveConfiguredState(
+    cfg,
+    'client',
+    values.name,
+    values['state-dir'],
+  );
   const serverRaw = values.server ?? asString(cfg['server']) ?? '127.0.0.1:7000';
   const { host: serverHost, port: serverPort } = parseHostPort(serverRaw, '127.0.0.1', 'server');
 
@@ -475,6 +522,7 @@ function parseClientArgs(args: string[]): {
     detach: values.detach ?? false,
     waitReadyMs,
     name,
+    stateDir,
     stateFile,
     ttlSeconds,
     serverHost,
@@ -504,6 +552,7 @@ async function runServerCommand(rawArgs: string[], fullArgv: string[]): Promise<
       dryRun: true,
       role: 'server',
       name: parsed.name,
+      stateDir: parsed.stateDir,
       stateFile: parsed.stateFile,
       bind: parsed.bind,
       port: parsed.port,
@@ -533,6 +582,8 @@ async function runServerCommand(rawArgs: string[], fullArgv: string[]): Promise<
   ensureStateFileNotRunning(parsed.stateFile);
 
   const startedAt = new Date().toISOString();
+  const processFingerprint = readProcessFingerprint(process.pid);
+  const stateOwner = { pid: process.pid, startedAt, process: processFingerprint };
   let state: RuntimeState = 'starting';
   let serverPort = parsed.port;
   let tlsEnabled = parsed.tlsCert !== undefined && parsed.tlsKey !== undefined;
@@ -548,13 +599,15 @@ async function runServerCommand(rawArgs: string[], fullArgv: string[]): Promise<
   };
   let getProxies = (): RegisteredProxy[] => [];
 
-  const flushState = (): void => {
+  const flushState = (strict = false): void => {
     const record: StateRecord = {
       version: VERSION,
       role: 'server',
       name: parsed.name,
       pid: process.pid,
+      ...(processFingerprint ? { process: processFingerprint } : {}),
       state,
+      stateDir: parsed.stateDir,
       stateFile: parsed.stateFile,
       startedAt,
       updatedAt: new Date().toISOString(),
@@ -567,37 +620,47 @@ async function runServerCommand(rawArgs: string[], fullArgv: string[]): Promise<
     };
     try {
       writeStateAtomic(parsed.stateFile, record);
-    } catch {
+    } catch (err) {
+      if (strict) throw err;
       // Avoid crashing active server on transient state-file errors.
     }
   };
 
-  const server = await startTunnelServer({
-    bind: parsed.bind,
-    port: parsed.port,
-    proxyBind: parsed.proxyBind,
-    allowPorts: parsePortRanges(parsed.allowPortsRaw),
-    maxSessions: parsed.maxSessions,
-    maxProxies: parsed.maxProxies,
-    maxConns: parsed.maxConns,
-    poolTarget: parsed.poolTarget,
-    heartbeatIntervalMs: parsed.heartbeatIntervalMs,
-    heartbeatTimeoutMs: parsed.heartbeatTimeoutMs,
-    workAcquireTimeoutMs: 10_000,
-    token: parsed.token,
-    requiresAuth: parsed.requiresAuth,
-    tlsCert: parsed.tlsCert,
-    tlsKey: parsed.tlsKey,
-    tlsCa: parsed.tlsCa,
-    logger,
-    onStatsChange: () => {
-      currentStats = {
-        ...server.stats.snapshot(),
-        activeSessions: server.stats.activeSessions ?? 0,
-      };
-      flushState();
-    },
-  });
+  // Fail fast on unsafe/unwritable state directory before binding ports.
+  flushState(true);
+
+  let server: Awaited<ReturnType<typeof startTunnelServer>>;
+  try {
+    server = await startTunnelServer({
+      bind: parsed.bind,
+      port: parsed.port,
+      proxyBind: parsed.proxyBind,
+      allowPorts: parsePortRanges(parsed.allowPortsRaw),
+      maxSessions: parsed.maxSessions,
+      maxProxies: parsed.maxProxies,
+      maxConns: parsed.maxConns,
+      poolTarget: parsed.poolTarget,
+      heartbeatIntervalMs: parsed.heartbeatIntervalMs,
+      heartbeatTimeoutMs: parsed.heartbeatTimeoutMs,
+      workAcquireTimeoutMs: 10_000,
+      token: parsed.token,
+      requiresAuth: parsed.requiresAuth,
+      tlsCert: parsed.tlsCert,
+      tlsKey: parsed.tlsKey,
+      tlsCa: parsed.tlsCa,
+      logger,
+      onStatsChange: () => {
+        currentStats = {
+          ...server.stats.snapshot(),
+          activeSessions: server.stats.activeSessions ?? 0,
+        };
+        flushState();
+      },
+    });
+  } catch (err) {
+    removeStateFileIfOwned(parsed.stateFile, stateOwner);
+    throw err;
+  }
 
   serverPort = server.port;
   tlsEnabled = server.tlsEnabled;
@@ -607,7 +670,13 @@ async function runServerCommand(rawArgs: string[], fullArgv: string[]): Promise<
     activeSessions: server.stats.activeSessions ?? 0,
   };
   state = 'ready';
-  flushState();
+  try {
+    flushState(true);
+  } catch (err) {
+    await server.close();
+    removeStateFileIfOwned(parsed.stateFile, stateOwner);
+    throw err;
+  }
 
   const stateTimer = setInterval(() => {
     currentStats = {
@@ -623,6 +692,7 @@ async function runServerCommand(rawArgs: string[], fullArgv: string[]): Promise<
     role: 'server',
     name: parsed.name,
     pid: process.pid,
+    stateDir: parsed.stateDir,
     stateFile: parsed.stateFile,
     endpoint: `${parsed.bind}:${serverPort}`,
     port: serverPort,
@@ -645,7 +715,7 @@ async function runServerCommand(rawArgs: string[], fullArgv: string[]): Promise<
       clearInterval(stateTimer);
       logger.info(`Shutting down server (${reason})`);
       void server.close().finally(() => {
-        removeStateFile(parsed.stateFile);
+        removeStateFileIfOwned(parsed.stateFile, stateOwner);
         resolve();
       });
     };
@@ -669,6 +739,7 @@ async function runClientCommand(rawArgs: string[], fullArgv: string[]): Promise<
       dryRun: true,
       role: 'client',
       name: parsed.name,
+      stateDir: parsed.stateDir,
       stateFile: parsed.stateFile,
       server: `${parsed.serverHost}:${parsed.serverPort}`,
       proxies: parsed.proxies,
@@ -694,19 +765,22 @@ async function runClientCommand(rawArgs: string[], fullArgv: string[]): Promise<
   ensureStateFileNotRunning(parsed.stateFile);
 
   const startedAt = new Date().toISOString();
+  const processFingerprint = readProcessFingerprint(process.pid);
   let state: RuntimeState = 'starting';
   let lastError: { code: string; message: string } | undefined;
   let notifiedParentReady = false;
   let activeProxies: RegisteredProxy[] = [];
   let clientHandle: ReturnType<typeof startTunnelClient> | undefined;
 
-  const flushState = (): void => {
+  const flushState = (strict = false): void => {
     const record: StateRecord = {
       version: VERSION,
       role: 'client',
       name: parsed.name,
       pid: process.pid,
+      ...(processFingerprint ? { process: processFingerprint } : {}),
       state,
+      stateDir: parsed.stateDir,
       stateFile: parsed.stateFile,
       startedAt,
       updatedAt: new Date().toISOString(),
@@ -728,12 +802,14 @@ async function runClientCommand(rawArgs: string[], fullArgv: string[]): Promise<
     };
     try {
       writeStateAtomic(parsed.stateFile, record);
-    } catch {
+    } catch (err) {
+      if (strict) throw err;
       // Avoid crashing active client on transient state-file errors.
     }
   };
 
-  flushState();
+  // Fail fast on unsafe/unwritable state directory before opening connections.
+  flushState(true);
 
   clientHandle = startTunnelClient({
     serverHost: parsed.serverHost,
@@ -768,6 +844,7 @@ async function runClientCommand(rawArgs: string[], fullArgv: string[]): Promise<
         role: 'client',
         name: parsed.name,
         pid: process.pid,
+        stateDir: parsed.stateDir,
         stateFile: parsed.stateFile,
         endpoint: `${parsed.serverHost}:${parsed.serverPort}`,
         tls: parsed.tls,
@@ -811,11 +888,16 @@ async function runClientCommand(rawArgs: string[], fullArgv: string[]): Promise<
     if (ttlTimer) clearTimeout(ttlTimer);
     process.off('SIGINT', onSigInt);
     process.off('SIGTERM', onSigTerm);
-    removeStateFile(parsed.stateFile);
+    removeStateFileIfOwned(parsed.stateFile, {
+      pid: process.pid,
+      startedAt,
+      process: processFingerprint,
+    });
   }
 }
 
 function parseStateTargetArgs(rawArgs: string[], includeTimeout: boolean): {
+  stateDir: string;
   stateFile: string;
   json: boolean;
   quiet: boolean;
@@ -828,7 +910,7 @@ function parseStateTargetArgs(rawArgs: string[], includeTimeout: boolean): {
     options: {
       role: { type: 'string' },
       name: { type: 'string' },
-      'state-file': { type: 'string' },
+      'state-dir': { type: 'string' },
       json: { type: 'boolean' },
       quiet: { type: 'boolean' },
       ...(includeTimeout ? { 'timeout-ms': { type: 'string' as const } } : {}),
@@ -843,13 +925,15 @@ function parseStateTargetArgs(rawArgs: string[], includeTimeout: boolean): {
   if (role !== 'server' && role !== 'client') {
     throw new NeatFrpError('E_INVALID_ARGS', `Invalid --role: "${role}" (expected "server" or "client")`);
   }
-  const name = values.name ?? 'default';
-  const stateFile = values['state-file'] ?? defaultStateFile(role, name);
+  const name = validateInstanceName(values.name ?? 'default');
+  const stateDir = resolveStateDir(values['state-dir']);
+  const stateFile = stateFilePath(stateDir, role, name);
   const timeoutRaw = (values as Record<string, unknown>)['timeout-ms'];
   const timeoutMs =
     typeof timeoutRaw === 'string' ? parsePositiveInt(timeoutRaw, '--timeout-ms') : 5000;
 
   return {
+    stateDir,
     stateFile,
     json: values.json ?? false,
     quiet: values.quiet ?? false,
@@ -861,8 +945,14 @@ async function runStatusCommand(rawArgs: string[]): Promise<void> {
   const { stateFile, json, quiet } = parseStateTargetArgs(rawArgs, false);
   const logger = createLogger({ json, quiet });
   const status = readStatus(stateFile);
+  const statusLabel = status.running
+    ? status.state
+    : status.staleReason === 'pid_reused'
+      ? 'stopped (stale: pid reused)'
+      : 'stopped';
   const humanLines = [
-    `neatfrp ${status.role} (${status.name}) status: ${status.running ? status.state : 'stopped'} (pid=${status.pid})`,
+    `neatfrp ${status.role} (${status.name}) status: ${statusLabel} (pid=${status.pid})`,
+    `  stateDir: ${status.stateDir}`,
     `  stateFile: ${status.stateFile}`,
     `  uptime: ${Math.round(status.uptimeMs / 1000)}s`,
     `  conns: active=${status.stats.activeConns} total=${status.stats.totalConns} idlePool=${status.stats.idlePoolSize}`,
@@ -876,9 +966,12 @@ async function runStopCommand(rawArgs: string[]): Promise<void> {
   const { stateFile, json, quiet, timeoutMs } = parseStateTargetArgs(rawArgs, true);
   const logger = createLogger({ json, quiet });
   const result = await stopByStateFile(stateFile, timeoutMs);
-  const human = result.alreadyStopped
-    ? `neatfrp pid=${result.pid} was already stopped (cleaned stale state file)`
-    : `neatfrp pid=${result.pid} stopped${result.forced ? ' (forced)' : ''}`;
+  const human =
+    result.alreadyStopped && result.reason === 'pid_reused'
+      ? `neatfrp pid=${result.pid} does not match recorded process (pid reused; cleaned stale state file)`
+      : result.alreadyStopped
+        ? `neatfrp pid=${result.pid} was already stopped (cleaned stale state file)`
+        : `neatfrp pid=${result.pid} stopped${result.forced ? ' (forced)' : ''}`;
   logger.data(result, human);
 }
 

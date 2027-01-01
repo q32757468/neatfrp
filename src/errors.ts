@@ -80,7 +80,7 @@ export const ERROR_CATALOG = {
   E_NOT_RUNNING: {
     exitCode: EXIT_CODES.STATE,
     retryable: false,
-    defaultHint: 'Check the --state-file path or start the daemon first with --detach.',
+    defaultHint: 'Check --role/--name/--state-dir (or NEATFRP_STATE_DIR), or start the daemon first with --detach.',
   },
   E_STATE_FILE: {
     exitCode: EXIT_CODES.STATE,

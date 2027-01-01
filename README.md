@@ -47,6 +47,8 @@ NEATFRP_TOKEN=change-me npx neatfrp client \
 ```
 
 ### 生命周期管理
+状态文件按 `<stateDir>/<role>-<name>.json` 存放。目录优先级：`--state-dir` > `config.stateDir`（仅 `server`/`client`）> `NEATFRP_STATE_DIR` > `XDG_RUNTIME_DIR/neatfrp` > `os.tmpdir()/neatfrp-<uid>`。`--name` 需匹配 `/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/`。
+
 ```bash
 npx neatfrp status --role client --name default --json
 npx neatfrp stop   --role client --name default --json
